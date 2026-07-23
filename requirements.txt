@@ -8,3 +8,5 @@ packaging
 rich
 aiodns
 pydantic
+faster-whisper
+numpy

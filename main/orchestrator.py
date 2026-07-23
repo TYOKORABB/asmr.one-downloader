@@ -33,6 +33,7 @@ class Orchestrator:
         self._tokens = 0.0
         self._last_token_update = time.time()
         self._token_lock = asyncio.Lock()
+        self.transcriber = None
 
     async def _consume_bandwidth(self, chunk_size: int) -> None:
         """Global token-bucket bandwidth throttler."""
@@ -180,115 +181,56 @@ class Orchestrator:
 
     async def download_file(self, track: TrackItem, meta: WorkMetadata, 
                            prog: ProgressReporter, main_task: Any, cover: Path) -> None:
-        """Download a single file with individual progress tracking."""
-        path = track.save_path
-        logging.debug(f"[{meta.rj_id}] Starting download loop for {track.title} -> {path}")
-        
-        # Add an individual progress task for this specific file
-        file_task = prog.add_task(f"[cyan]Downloading: {track.title[:30]}[/cyan]", total=track.size)
-
-        # Ensure parent directory exists before applying Windows \\?\ long path prefix
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            self.log_ui(f"[red]Failed to create directory: {e}[/red]")
-            logging.exception(f"Failed to create directory {path.parent} for {track.title}")
-            self.stats.failed += 1
-            self.stats.failures.append((track.title, f"Directory error: {e}"))
+        """Stream audio and transcribe it in real-time."""
+        if track.type != 'audio':
+            self.stats.skipped += 1
+            prog.update_task(main_task, advance=track.size)
             return
 
-        # Use prefix \\?\ on Windows for paths > 250 chars
-        if sys.platform == "win32" and len(str(path.absolute())) > 250:
-            path = Path("\\\\?\\" + str(path.resolve()))
-            
-        tmp_path = Path(str(path) + ".tmp")
+        if self.transcriber is None:
+            from main.transcriber import Transcriber
+            self.transcriber = Transcriber()
 
-        for attempt in range(20):
+        path = track.save_path
+        logging.debug(f"[{meta.rj_id}] Starting transcription loop for {track.title} -> {path}")
+        
+        # Add an individual progress task for this specific file
+        file_task = prog.add_task(f"[cyan]Transcribing: {track.title[:30]}[/cyan]", total=track.size)
+
+        for attempt in range(5):
             try:
-                db_state = self.db.file_state_get(meta.rj_id, str(path))
-                if db_state and db_state['status'] == 'completed' and path.exists():
+                db_state = self.db.file_state_get(meta.rj_id, str(path) + "_transcribed")
+                if db_state and db_state['status'] == 'completed':
                     if attempt == 0:
                         self.stats.skipped += 1
-                        logging.debug(f"[{meta.rj_id}] File {track.title} already completed in DB and exists on disk. Skipping.")
+                        logging.debug(f"[{meta.rj_id}] File {track.title} already transcribed. Skipping.")
                     prog.update_task(main_task, advance=track.size)
                     prog.remove_task(file_task)
                     return
 
-                # If the final file exists and is the correct size, we're done
-                if path.exists() and path.stat().st_size == track.size:
-                    if attempt == 0:
-                        self.stats.skipped += 1
-                    prog.update_task(main_task, advance=track.size)
-                    prog.remove_task(file_task)
-                    return
-
-                existing_size = tmp_path.stat().st_size if tmp_path.exists() else 0
-                
-                if existing_size > track.size:
-                    existing_size = 0
-                    tmp_path.unlink()
-
-                headers = {"Range": f"bytes={existing_size}-"} if existing_size else {}
-                if existing_size:
-                    logging.debug(f"[{meta.rj_id}] Resuming {track.title} from byte {existing_size}")
-                    prog.update_task(file_task, completed=existing_size)
-                
                 async with self.sem:
-                    async with await self.kernel.stream(track.url, headers) as resp:
-                        if resp.status == 416:
-                            # Range not satisfiable, start over
-                            existing_size = 0
-                            headers = {}
-                            if tmp_path.exists():
-                                tmp_path.unlink()
-                            # It will retry on the next attempt loop iteration
-                            raise Exception("HTTP 416 Range Not Satisfiable")
-                            
+                    async with await self.kernel.stream(track.url, {}) as resp:
                         if resp.status not in [200, 206]:
-                            if attempt == 19:
+                            if attempt == 4:
                                 self.stats.failed += 1
-                                reason = f"HTTP {resp.status}"
-                                self.stats.failures.append((track.title, reason))
-                                msg = f"Failed: {track.title} ({reason}) - URL: {track.url}"
+                                self.stats.failures.append((track.title, f"HTTP {resp.status}"))
+                                msg = f"Failed: {track.title} (HTTP {resp.status})"
                                 self.log_ui(f"[red]{msg}[/red]")
                                 logging.error(msg)
                             continue
                         
-                        mode = "ab" if resp.status == 206 else "wb"
-                        async with aiofiles.open(tmp_path, mode) as f:
-                            async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
-                                await self._consume_bandwidth(len(chunk))
-                                await f.write(chunk)
-                                prog.update_task(main_task, advance=len(chunk))
-                                prog.update_task(file_task, advance=len(chunk))
-                                self.stats.bytes_downloaded += len(chunk)
-                
-                # Verify download completed successfully
-                if tmp_path.exists():
-                    actual_size = tmp_path.stat().st_size
-                    if track.size > 0 and actual_size != track.size:
-                        raise Exception(
-                            f"File size mismatch. Expected {track.size}, got {actual_size}"
+                        await self.transcriber.transcribe_stream(
+                            resp, path, meta.rj_id, track.title, prog, file_task, main_task
                         )
-                    # Rename .tmp -> final path (track.size == 0 means server didn't report size)
-                    if path.exists():
-                        path.unlink()
-                    tmp_path.rename(path)
-                    logging.debug(f"[{meta.rj_id}] Successfully downloaded {track.title}")
-                else:
-                    raise Exception(f"Temp file missing after download for {track.title}")
                 
-                if self.config.tag_audio and track.type == 'audio':
-                    await asyncio.to_thread(AudioProcessor.apply_tags, path, meta, cover)
-                
-                self.db.file_state_update(meta.rj_id, str(path), track.size, track.size, 'completed')
+                self.db.file_state_update(meta.rj_id, str(path) + "_transcribed", track.size, track.size, 'completed')
                 self.stats.success += 1
                 prog.remove_task(file_task)
                 return
                 
             except Exception as e:
-                logging.warning(f"Attempt {attempt+1}/20 failed for {track.title}: {e}")
-                if attempt == 19:
+                logging.warning(f"Attempt {attempt+1}/5 failed for {track.title}: {e}")
+                if attempt == 4:
                     self.stats.failed += 1
                     reason = f"{type(e).__name__}: {e}"
                     self.stats.failures.append((track.title, reason))
