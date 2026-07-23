@@ -10,3 +10,4 @@ aiodns
 pydantic
 faster-whisper
 numpy
+scipy

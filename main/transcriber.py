@@ -4,18 +4,21 @@ import logging
 import numpy as np
 from pathlib import Path
 import aiohttp
+import scipy.signal
 from faster_whisper import WhisperModel
 
 class Transcriber:
-    def __init__(self, model_size="base"):
+    def __init__(self, model_size="large-v3-turbo"):
         logging.info(f"Loading faster-whisper {model_size} model...")
-        # device="cpu" is safer for general compatibility, int8 to reduce memory
+        # device="cpu" is safer for general compatibility. 
+        # On Ubuntu+CUDA, user can change this to "cuda" and compute_type="float16"
         self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
     async def transcribe_stream(self, stream_response: aiohttp.ClientResponse, output_path: Path, rj_id: str, title: str, prog: any, file_task: any, main_task: any):
         """
-        Pipes data from aiohttp response into ffmpeg for decoding,
-        then reads PCM and transcribes in chunks.
+        Pipes data from aiohttp response into ffmpeg for decoding to 48kHz/Stereo,
+        forks the data into 1-second chunks for acoustic analysis,
+        and accumulates 30-second chunks for Whisper transcription.
         """
         cmd = [
             'ffmpeg',
@@ -23,8 +26,8 @@ class Transcriber:
             '-i', 'pipe:0',
             '-f', 's16le',
             '-acodec', 'pcm_s16le',
-            '-ar', '16000',
-            '-ac', '1',
+            '-ar', '48000',
+            '-ac', '2',
             'pipe:1'
         ]
         
@@ -57,9 +60,11 @@ class Transcriber:
         
         input_task = asyncio.create_task(pipe_input())
         
-        # Buffer 30 seconds of 16kHz mono 16-bit PCM (960,000 bytes)
-        chunk_size = 16000 * 2 * 30
+        # 1-second chunk of 48kHz Stereo 16-bit PCM (192,000 bytes)
+        one_sec_bytes = 48000 * 2 * 2
         buffer = b''
+        whisper_buffer = []
+        
         out_file = output_path.with_suffix('.txt')
         out_file.parent.mkdir(parents=True, exist_ok=True)
         
@@ -72,27 +77,69 @@ class Transcriber:
                 break
                 
             buffer += chunk
-            if len(buffer) >= chunk_size:
-                audio_data = buffer[:chunk_size]
-                buffer = buffer[chunk_size:]
-                await self._process_chunk(audio_data, out_file)
+            while len(buffer) >= one_sec_bytes:
+                audio_bytes = buffer[:one_sec_bytes]
+                buffer = buffer[one_sec_bytes:]
                 
+                # 1. Decode to 48kHz Stereo float64
+                # Shape: (48000, 2)
+                audio_array_1sec = np.frombuffer(audio_bytes, dtype=np.int16).reshape(-1, 2).astype(np.float64) / 32768.0
+                
+                # 2. Run custom acoustic analysis (1-second chunk)
+                asyncio.create_task(self._run_acoustic_analysis(audio_array_1sec))
+                
+                # 3. Accumulate for Whisper
+                whisper_buffer.append(audio_array_1sec)
+                
+                if len(whisper_buffer) >= 30:
+                    # We have 30 seconds of audio
+                    thirty_sec_array = np.concatenate(whisper_buffer, axis=0)
+                    whisper_buffer = []
+                    await self._process_whisper_chunk(thirty_sec_array, out_file)
+                
+        # Process remaining buffer
         if len(buffer) > 0:
-            await self._process_chunk(buffer, out_file)
+            # Handle final partial 1-second chunk if any
+            audio_array_partial = np.frombuffer(buffer, dtype=np.int16).reshape(-1, 2).astype(np.float64) / 32768.0
+            asyncio.create_task(self._run_acoustic_analysis(audio_array_partial))
+            whisper_buffer.append(audio_array_partial)
+            
+        if len(whisper_buffer) > 0:
+            final_array = np.concatenate(whisper_buffer, axis=0)
+            await self._process_whisper_chunk(final_array, out_file)
             
         await input_task
         await process.wait()
 
-    async def _process_chunk(self, audio_bytes: bytes, out_file: Path):
-        if len(audio_bytes) < 3200: # Ignore tiny chunks < 0.1s
+    async def _run_acoustic_analysis(self, audio_array: np.ndarray):
+        """
+        Hook for custom acoustic analysis.
+        Expects a float64 array of shape (N, 2) at 48kHz.
+        """
+        # TODO: Implement your custom analysis logic here
+        # Example: heat_map = compress_to_macro_windows(audio_array)
+        pass
+
+    async def _process_whisper_chunk(self, audio_array: np.ndarray, out_file: Path):
+        """
+        Downsamples the 48kHz stereo float64 array to 16kHz mono float32 and transcribes.
+        """
+        # 1. Stereo to Mono (average the two channels)
+        mono_array = np.mean(audio_array, axis=1)
+        
+        # 2. Downsample 48kHz -> 16kHz (factor of 3)
+        # Using scipy.signal.resample for high quality anti-aliasing
+        num_samples = len(mono_array) // 3
+        if num_samples == 0:
             return
             
-        # Convert bytes to float32 numpy array normalized to [-1.0, 1.0]
-        audio_array = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        resampled_array = scipy.signal.resample(mono_array, num_samples)
+        
+        # 3. Convert to float32
+        final_16k_mono = resampled_array.astype(np.float32)
         
         def run_transcription():
-            # Transcription language fixed to Japanese since it's ASMR.ONE
-            segments, info = self.model.transcribe(audio_array, beam_size=5, language="ja")
+            segments, info = self.model.transcribe(final_16k_mono, beam_size=5, language="ja")
             return list(segments)
             
         segments = await asyncio.to_thread(run_transcription)
@@ -103,5 +150,4 @@ class Transcriber:
                     text = segment.text.strip()
                     if text:
                         f.write(f"{text}\n")
-                        # Output directly to terminal to show streaming progress
                         print(f"[TRANSCRIPT {out_file.stem[:20]}] {text}")
