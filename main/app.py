@@ -34,6 +34,39 @@ from main.network import NetworkKernel, NetworkDiagnostics
 from main.orchestrator import Orchestrator
 from main.progress import RichProgressReporter
 
+def is_interactive() -> bool:
+    """True when a human can actually answer a prompt.
+
+    Under cron, a pipe, or `< /dev/null` there is no one to answer; Rich's
+    Prompt.ask raises EOFError on the missing input and the run dies *after*
+    the work has already succeeded. Callers use this to fall back to defaults.
+    """
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        return False
+
+
+def pause(message: str = "[dim]Press Enter to continue...[/dim]") -> None:
+    """Wait for the user, but only when there is a user."""
+    if not is_interactive():
+        return
+    try:
+        Prompt.ask(message, default="")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def confirm(message: str, *, default: bool = False) -> bool:
+    """Ask a yes/no question, returning `default` when non-interactive."""
+    if not is_interactive():
+        return default
+    try:
+        return Confirm.ask(message, default=default)
+    except (EOFError, KeyboardInterrupt):
+        return default
+
+
 def get_source_code(meta_raw: dict, fallback: str) -> str:
     """Prefer the original DLsite code, e.g. RJ01304763 or VJ01002074."""
     return str(meta_raw.get('source_id') or fallback).upper()
@@ -56,6 +89,12 @@ class Mainframe:
         self.console = console
         self.dry_run = False
         self.auto_all = False  # set True by --all flag in main()
+        # 無人(cron)運用の安全弁。main() の --scheduled 等で上書きされる。
+        self.scheduled = False               # True で下記ガードを有効化
+        self.max_works = None                # 1回あたりの最大処理作品数（None=無制限）
+        self.work_interval = 0.0             # 作品間の待機秒（asmr.one/DLsite への礼儀）
+        self.max_consecutive_failures = 3    # 連続ネットワーク失敗での安全停止しきい値
+        self.deadline_min = None             # 1回の実行時間の予算（分）。None=無制限
         
         if not self.config.output_dir.exists():
             console.print(f"[yellow]Warning: Output directory '{self.config.output_dir}' does not exist and will be created.[/yellow]")
@@ -195,26 +234,46 @@ class Mainframe:
         return selected
     
 
-    async def _run_job_safe(self, rj_id: str) -> int:
-        """Helper to run a job and safely cleanup the event loop resources."""
+    async def _run_job_safe(self, rj_id: str) -> str:
+        """Run a job and safely cleanup the event loop resources.
+
+        Returns a status string: "ok" | "skip" | "net_fail" | "fail".
+        "net_fail" means asmr.one looked unreachable/blocking for this work
+        (used by the scheduled runner's consecutive-failure safe-stop).
+        """
         self.kernel = NetworkKernel(self.config)
         self.orc = Orchestrator(self.kernel, self.config, self.db)
         try:
-            await self.execute_job(rj_id)
-            return self.orc.stats.failed
+            return await self.execute_job(rj_id)
         finally:
             if self.kernel:
                 await self.kernel.shutdown()
 
-    async def execute_job(self, rj_id: str) -> int:
-        """Execute a download job for a specific work code."""
+    @staticmethod
+    def _looks_like_network_failure(reason: str) -> bool:
+        """Heuristic: does a failure reason indicate asmr.one connectivity trouble?"""
+        markers = ("DecodeError", "HTTP 4", "HTTP 5", "ClientConnector",
+                   "Timeout", "TimeoutError", "Connection", "入力ストリームが中断",
+                   "ミラー", "mirror")
+        return any(m in reason for m in markers)
+
+    async def execute_job(self, rj_id: str) -> str:
+        """Execute an analysis job for a work code. Returns a status string."""
         work_code = normalize_work_code(rj_id) or rj_id
         self.orc.log_ui(f"Fetching metadata for {work_code}...")
-        
+
         meta_raw = await self.kernel.fetch(f"/api/workInfo/{work_code}")
         if not meta_raw:
             self.orc.log_ui(f"[red]Failed to fetch metadata for {work_code}[/red]")
-            return 1
+            return "net_fail"
+
+        # 日本語作品のみ解析する（中国語/英語などの音声作品は除外）。
+        # スカウトで弾いていても、手動投入や batch 経由の作品に効かせる安全網。
+        from main.scout import is_japanese
+        if not is_japanese(meta_raw):
+            self.orc.log_ui(f"[yellow]日本語以外のためスキップ: {work_code}[/yellow]")
+            console.print(f"[yellow]日本語以外の作品のためスキップします: {work_code}[/yellow]")
+            return "skip"
 
         source_code = get_source_code(meta_raw, work_code)
         track_lookup_id = get_track_lookup_id(meta_raw, work_code)
@@ -236,7 +295,7 @@ class Mainframe:
         tracks_raw = await self.kernel.fetch(f"/api/tracks/{track_lookup_id}?v=2")
         if not tracks_raw:
             self.orc.log_ui(f"[red]Failed to fetch tracks for {source_code}[/red]")
-            return 1
+            return "net_fail"
         
         root_path = self.orc.get_save_path(meta)
         hierarchy = self.orc.parse_hierarchy(tracks_raw, root_path, root_path)
@@ -306,30 +365,19 @@ class Mainframe:
         
         if not targets:
             self.orc.log_ui("[yellow]No tracks selected for download[/yellow]")
-            return 0
-            
+            return "skip"
+
         if self.dry_run:
             total_sz = sum(t.size for t in targets)
             console.print(f"\n[bold cyan][DRY RUN] Would download {len(targets)} files ({total_sz/1024/1024:.2f} MB) for {source_code}[/bold cyan]")
-            return 0
+            return "skip"
             
         self.clear()
         self.draw_header()
         
-        cover_path = None
-        if meta.cover_url:
-            root_path.mkdir(parents=True, exist_ok=True)
-            target_cover = root_path / "cover.jpg"
-            try:
-                async with await self.kernel.stream(meta.cover_url) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        with open(target_cover, 'wb') as f:
-                            f.write(data)
-                        cover_path = target_cover
-            except Exception:
-                cover_path = None
-        
+        # カバー画像は音声タグ付け用だったが、ファイルを保存しなくなったため取得しない。
+        # 作品のジャケットは asmr_tracks 側が DLsite メタデータから持つ。
+
         layout = Layout()
         layout.split_column(
             Layout(name="prog", size=10),
@@ -367,36 +415,42 @@ class Mainframe:
         
         self.orc.stats = SessionStats()
         
+        summary = None
+        analysis_error = None
         with Live(layout, refresh_per_second=10, console=console):
             layout["prog"].update(Panel(prog, border_style="blue"))
-            
+
             async def updater():
                 while not prog.finished:
                     log_text = "\n".join(self.orc.logs[-5:])
                     layout["logs"].update(Panel(log_text, title="Log", border_style="dim"))
                     await asyncio.sleep(0.5)
-            
+
             update_task = asyncio.create_task(updater())
-            
+
             reporter = RichProgressReporter(prog)
-            coros = [
-                self.orc.download_file(t, meta, reporter, main_task, cover_path) 
-                for t in targets
-            ]
-            await asyncio.gather(*coros)
-            
+            try:
+                summary = await self.orc.analyze_work(meta, targets, reporter, main_task)
+            except Exception as e:
+                analysis_error = e
+                logging.exception(f"Analysis failed for {source_code}")
+
             await asyncio.sleep(1.0)
             update_task.cancel()
-        
-        def get_final_size(t: TrackItem) -> int:
-            try:
-                return t.save_path.stat().st_size
-            except FileNotFoundError:
-                return 0
-                
-        final_size = sum(get_final_size(t) for t in targets)
-        self.db.register(meta, final_size, root_path)
-        self.orc.generate_m3u_playlist(root_path, meta)
+
+        if analysis_error is not None:
+            from main.analysis import SkipWork
+            if isinstance(analysis_error, SkipWork):
+                console.print(f"[yellow]スキップ: {analysis_error}[/yellow]")
+                pause()
+                return "skip"
+            console.print(f"[bold red]解析に失敗しました:[/bold red] {analysis_error}")
+            pause()
+            # 全トラック失敗。理由がネットワーク由来なら net_fail（安全停止のシグナル）。
+            return "net_fail" if self._looks_like_network_failure(str(analysis_error)) else "fail"
+
+        # 音源は保存しないため、ライブラリには解析済みの記録だけを残す
+        self.db.register(meta, 0, root_path)
         try:
             if selection_file.exists():
                 selection_file.unlink()
@@ -408,25 +462,28 @@ class Mainframe:
         
         sum_tab = Table(show_header=True, header_style="bold magenta")
         sum_tab.add_column("Result")
-        sum_tab.add_column("Count")
-        sum_tab.add_row("Success", str(self.orc.stats.success))
-        
+        sum_tab.add_column("Value")
+        sum_tab.add_row("Tracks analyzed", str(self.orc.stats.success))
+
         elapsed_sec = time.time() - self.orc.stats.start_time
-        speed = (self.orc.stats.bytes_downloaded / 1024**2) / elapsed_sec if elapsed_sec > 0 else 0
+        dl_mb = self.orc.stats.bytes_downloaded / 1024**2
+        speed = dl_mb / elapsed_sec if elapsed_sec > 0 else 0
         summary_data = [
-            ("Failed", self.orc.stats.failed, "red"),
-            ("Skipped", self.orc.stats.skipped, "yellow"),
+            ("Failed", str(self.orc.stats.failed), "red"),
+            ("Audio duration", f"{summary['duration_sec'] / 60:.1f} min", "cyan"),
+            ("Source format", summary["source_format"], "cyan"),
             ("Time Elapsed", f"{elapsed_sec:.1f}s", "cyan"),
             ("Avg Speed", f"{speed:.2f} MB/s", "cyan"),
-            ("Total Data", f"{self.orc.stats.bytes_downloaded / 1024**2:.2f} MB", "cyan")
+            ("Streamed", f"{dl_mb:.1f} MB (not stored)", "cyan"),
+            ("Transcript", "yes" if summary["transcript_url"] else "no", "cyan"),
+            ("Total heatmap", "yes" if summary["heatmap_url"] else "no", "cyan"),
         ]
-        
+
         for label, value, color in summary_data:
             sum_tab.add_row(f"[{color}]{label}[/{color}]", str(value))
-        
+
         console.print(Panel(sum_tab, title="Session Report", border_style="green"))
-        console.print(f"📂 Location: [link={root_path}]{root_path}[/link]")
-        
+
         if self.orc.stats.failures:
             fail_tab = Table(show_header=True, header_style="bold red", title="Failed Files")
             fail_tab.add_column("#", style="dim", width=4)
@@ -435,8 +492,10 @@ class Mainframe:
             for i, (filename, reason) in enumerate(self.orc.stats.failures, 1):
                 fail_tab.add_row(str(i), filename[:60], reason[:80])
             console.print(fail_tab)
-        
-        Prompt.ask("[dim]Press Enter to continue...[/dim]", default="")
+
+        pause()
+        # 1本でも解析できていれば成功扱い（作品は登録済み）。
+        return "ok"
 
     def search_online_works(self, keyword: str) -> None:
         """Search ASMR.ONE online catalog for works by keyword/tag and prompt to queue them."""
@@ -456,7 +515,7 @@ class Mainframe:
         works = asyncio.run(do_search())
         if not works:
             console.print(f"[yellow]No works found on ASMR.ONE for query: '{keyword}'[/yellow]")
-            Prompt.ask("\n[dim]Press Enter to continue...[/dim]", default="")
+            pause("\n[dim]Press Enter to continue...[/dim]")
             return
 
         table = Table(show_header=True, header_style="bold cyan", title=f"Search Results for '{keyword}'")
@@ -796,37 +855,58 @@ Timeout: {self.config.timeout}s
         
         console.print(Panel(stats, border_style="green"))
         
-        Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+        pause("\n[dim]Press Enter to continue...[/dim]")
     
 
 
     def process_queue(self) -> None:
-        """Process all pending items in the database queue."""
+        """Process pending items in the database queue.
+
+        In scheduled (cron) mode the following unattended guards apply:
+          - stop after `max_works` successful analyses (bounds downstream review/
+            report generation so the Gemini/Ollama queues don't back up),
+          - stop starting new works past `deadline_min` (see below),
+          - sleep `work_interval` between works (politeness to asmr.one / DLsite),
+          - safe-stop after `max_consecutive_failures` network failures (avoids
+            deepening an asmr.one IP block); such works stay 'pending' for next run.
+
+        **作品数だけで縛ると枠を突き破る。** 1作品の所要時間はトラック数でほぼ決まり、
+        実測で 5.8分（10トラック）〜126分（1916トラック）と20倍以上ばらつく。
+        「3作品」という上限は、10トラックの作品を3本引けば11分で終わるが、
+        97トラックを引けば100分かかる。そのため件数上限だけだと、
+        枠が余る回と次の重いジョブ（NSFW 32B / night_runner）へ食い込む回が両方出る。
+        `deadline_min` は**残り時間があるときだけ次の作品に着手する**ための予算で、
+        これがあることで件数上限を安心して引き上げられる。
+        なお進行中の1作品は打ち切らない（途中終了は部分データを残すため）ので
+        予算は「超過しない保証」ではなく「新規着手を止める線」である。
+        """
         while True:
+            run_started = time.monotonic()
             self.clear()
             console.print("[bold cyan]▶ Processing Download Queue...[/bold cyan]")
             console.print("Press [yellow]Ctrl+C[/yellow] during a download to safely pause and return to menu.\n")
-            
+
             failed_rjs = []
-            
+            ok_count = 0
+            consec_net = 0
+            seen_failed: set = set()   # net_fail した作品（この run では再選択しない）
+            stop_run = False
+
             while True:
-                pending = self.db.queue_get_pending()
+                pending = [p for p in self.db.queue_get_pending() if p['rj_id'] not in seen_failed]
                 if not pending:
                     console.print("[green]Queue is empty or all downloads completed.[/green]")
-                    time.sleep(1.5)
+                    time.sleep(0.5 if self.scheduled else 1.5)
                     break
-                    
+
                 rj = pending[0]['rj_id']
                 try:
                     self.db.queue_update_status(rj, 'active')
-                    failed = asyncio.run(self._run_job_safe(rj))
-                    self.db.queue_remove(rj)
-                    if failed and failed > 0:
-                        failed_rjs.append(rj)
+                    status = asyncio.run(self._run_job_safe(rj))
                 except KeyboardInterrupt:
                     console.print(f"\n[yellow]Download paused for {rj}. State saved to database.[/yellow]")
                     self.db.queue_update_status(rj, 'pending')
-                    if Confirm.ask("\n[yellow]Do you want to clean up in-progress .tmp files for this download?[/yellow]", default=False):
+                    if confirm("\n[yellow]Do you want to clean up in-progress .tmp files for this download?[/yellow]", default=False):
                         cleaned = 0
                         for path in self.config.output_dir.rglob("*.tmp"):
                             if str(rj) in str(path) and path.is_file():
@@ -838,18 +918,80 @@ Timeout: {self.config.timeout}s
                 except Exception as e:
                     console.print(f"\n[red]Error processing {rj}: {e}[/red]")
                     logging.exception(f"Error processing {rj}: {e}")
-                    # Remove from queue so it doesn't block future runs as a permanent 'error' row
+                    # 恒久 'error' 行でキューを塞がないよう削除。想定外例外はネット障害と断定しない。
                     self.db.queue_remove(rj)
                     failed_rjs.append(rj)
-                    time.sleep(1.5)
+                    consec_net = 0
+                    if not self.scheduled:
+                        time.sleep(1.5)
+                        break
+                    continue
+
+                # --- status: "ok" | "skip" | "net_fail" | "fail" ---
+                if status == "net_fail":
+                    consec_net += 1
+                    seen_failed.add(rj)
+                    self.db.queue_update_status(rj, 'pending')  # 次回 cron で再試行
+                    failed_rjs.append(rj)
+                    if self.scheduled and consec_net >= self.max_consecutive_failures:
+                        console.print(
+                            f"\n[bold red]⚠ 連続 {consec_net} 件のネットワーク失敗。"
+                            "asmr.one のブロック回避のため安全停止します。"
+                            "残りは次回に持ち越します。[/bold red]"
+                        )
+                        logging.warning("Safe-stop: %d consecutive network failures", consec_net)
+                        stop_run = True
+                        break
+                else:
+                    self.db.queue_remove(rj)
+                    consec_net = 0
+                    if status == "ok":
+                        ok_count += 1
+                    elif status == "fail":
+                        failed_rjs.append(rj)
+                    # "skip" は失敗ではないので何もしない
+
+                # 1回あたりの上限（成功件数ベース）。下流の生成キューを溢れさせない。
+                if self.scheduled and self.max_works and ok_count >= self.max_works:
+                    console.print(
+                        f"\n[cyan]1回あたりの上限 {self.max_works} 作品に到達。"
+                        "残りは次回に持ち越します。[/cyan]"
+                    )
+                    stop_run = True
                     break
-                    
+
+                # 実行時間の予算。最低1作品は必ず着手するので、run が空振りにはならない。
+                if self.scheduled and self.deadline_min:
+                    elapsed = (time.monotonic() - run_started) / 60.0
+                    if elapsed >= self.deadline_min:
+                        console.print(
+                            f"\n[cyan]実行時間の予算 {self.deadline_min:.0f} 分に到達"
+                            f"（経過 {elapsed:.0f} 分・成功 {ok_count} 作品）。"
+                            "次の作品には着手せず、残りは次回に持ち越します。[/cyan]"
+                        )
+                        stop_run = True
+                        break
+
+                # 作品間の待機（キューに残りがある時のみ）
+                if self.scheduled and self.work_interval > 0:
+                    if [p for p in self.db.queue_get_pending() if p['rj_id'] not in seen_failed]:
+                        time.sleep(self.work_interval)
+
+            # 無人モードは対話的リトライを行わず 1 パスで終了する
+            if self.scheduled:
+                if ok_count or failed_rjs:
+                    console.print(
+                        f"[dim]完了: 成功 {ok_count} / 失敗 {len(failed_rjs)}"
+                        f"{'（安全停止）' if stop_run else ''}[/dim]"
+                    )
+                break
+
             if failed_rjs:
-                if Confirm.ask(f"\n[yellow]{len(failed_rjs)} work codes had failed downloads. Retry them now?[/yellow]"):
+                if confirm(f"\n[yellow]{len(failed_rjs)} work codes had failed downloads. Retry them now?[/yellow]"):
                     for rj in failed_rjs:
                         self.db.queue_add(rj)
                     continue
-            
+
             break
 
         if sys.platform == 'win32':
@@ -976,7 +1118,7 @@ Timeout: {self.config.timeout}s
             
             if choice == "1":
                 self.run_diagnostic()
-                Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+                pause("\n[dim]Press Enter to continue...[/dim]")
             elif choice == "2":
                 console.print("\n[yellow]Running PRAGMA integrity_check and VACUUM...[/yellow]")
                 success, msg = self.db.repair_database()
@@ -984,7 +1126,7 @@ Timeout: {self.config.timeout}s
                     console.print(f"[green]✓ {msg}[/green]")
                 else:
                     console.print(f"[red]✗ {msg}[/red]")
-                Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+                pause("\n[dim]Press Enter to continue...[/dim]")
             elif choice == "3":
                 pending = self.db.queue_get_pending()
                 active = self.db.conn.execute("SELECT * FROM download_queue WHERE status = 'active'").fetchall()
@@ -1016,7 +1158,7 @@ Timeout: {self.config.timeout}s
                             path.unlink()
                         console.print(f"[green]✓ Deleted {len(files_to_delete)} files.[/green]")
                 
-                Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+                pause("\n[dim]Press Enter to continue...[/dim]")
             elif choice == "4":
                 console.print("\n[yellow]Pinging all API mirrors...[/yellow]")
                 results = asyncio.run(NetworkDiagnostics.get_all_latencies(self.config.proxy, getattr(self.config, 'dns', None)))
@@ -1045,7 +1187,7 @@ Timeout: {self.config.timeout}s
 
                     table.add_row(mirror, ms, status, g_status)
                 console.print(table)
-                Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+                pause("\n[dim]Press Enter to continue...[/dim]")
             elif choice == "5":
                 from main.updater import GitHubUpdater
                 updater = GitHubUpdater()
@@ -1058,13 +1200,13 @@ Timeout: {self.config.timeout}s
                         updater.perform_self_update(zip_url)
                 else:
                     console.print(f"[green]You are running the latest version ({APP_VERSION}).[/green]")
-                Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+                pause("\n[dim]Press Enter to continue...[/dim]")
             elif choice == "6":
                 from main.github_cli import GitHubCLIHelper
                 gh_helper = GitHubCLIHelper()
                 gh_helper.display_latest_release_notes()
                 console.print("")
                 gh_helper.display_open_issues()
-                Prompt.ask("\n[dim]Press Enter to continue...[/dim]")
+                pause("\n[dim]Press Enter to continue...[/dim]")
             elif choice == "b":
                 break

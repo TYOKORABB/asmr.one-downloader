@@ -5,7 +5,6 @@ import time
 import urllib.parse
 import asyncio
 import logging
-import aiofiles
 from pathlib import Path
 from datetime import datetime
 from typing import List, Any
@@ -18,7 +17,6 @@ from main.models import WorkMetadata, TrackItem, SessionStats
 from main.config import ConfigManager
 from main.db import LibraryVault
 from main.network import NetworkKernel
-from main.audio import AudioProcessor
 
 
 class Orchestrator:
@@ -33,7 +31,6 @@ class Orchestrator:
         self._tokens = 0.0
         self._last_token_update = time.time()
         self._token_lock = asyncio.Lock()
-        self.transcriber = None
 
     async def _consume_bandwidth(self, chunk_size: int) -> None:
         """Global token-bucket bandwidth throttler."""
@@ -179,66 +176,68 @@ class Orchestrator:
 
         return items
 
-    async def download_file(self, track: TrackItem, meta: WorkMetadata, 
-                           prog: ProgressReporter, main_task: Any, cover: Path) -> None:
-        """Stream audio and transcribe it in real-time."""
-        if track.type != 'audio':
-            self.stats.skipped += 1
-            prog.update_task(main_task, advance=track.size)
-            return
+    def _open_stream(self, track: TrackItem, prog: ProgressReporter,
+                     main_task: Any, file_task: Any):
+        """Build a factory that yields the track's bytes from the CDN.
 
-        if self.transcriber is None:
-            from main.transcriber import Transcriber
-            self.transcriber = Transcriber()
-
-        path = track.save_path
-        logging.debug(f"[{meta.rj_id}] Starting transcription loop for {track.title} -> {path}")
-        
-        # Add an individual progress task for this specific file
-        file_task = prog.add_task(f"[cyan]Transcribing: {track.title[:30]}[/cyan]", total=track.size)
-
-        for attempt in range(5):
-            try:
-                db_state = self.db.file_state_get(meta.rj_id, str(path) + "_transcribed")
-                if db_state and db_state['status'] == 'completed':
-                    if attempt == 0:
-                        self.stats.skipped += 1
-                        logging.debug(f"[{meta.rj_id}] File {track.title} already transcribed. Skipping.")
-                    prog.update_task(main_task, advance=track.size)
-                    prog.remove_task(file_task)
-                    return
-
+        Returns a callable so the caller can reopen the stream on retry.
+        Nothing is written to disk; bytes go straight to ffmpeg.
+        """
+        def factory():
+            async def gen():
                 async with self.sem:
-                    async with await self.kernel.stream(track.url, {}) as resp:
-                        if resp.status not in [200, 206]:
-                            if attempt == 4:
-                                self.stats.failed += 1
-                                self.stats.failures.append((track.title, f"HTTP {resp.status}"))
-                                msg = f"Failed: {track.title} (HTTP {resp.status})"
-                                self.log_ui(f"[red]{msg}[/red]")
-                                logging.error(msg)
-                            continue
-                        
-                        await self.transcriber.transcribe_stream(
-                            resp, path, meta.rj_id, track.title, prog, file_task, main_task
-                        )
-                
-                self.db.file_state_update(meta.rj_id, str(path) + "_transcribed", track.size, track.size, 'completed')
-                self.stats.success += 1
-                prog.remove_task(file_task)
-                return
-                
-            except Exception as e:
-                logging.warning(f"Attempt {attempt+1}/5 failed for {track.title}: {e}")
-                if attempt == 4:
-                    self.stats.failed += 1
-                    reason = f"{type(e).__name__}: {e}"
-                    self.stats.failures.append((track.title, reason))
-                    msg = f"Failed: {track.title} ({type(e).__name__})"
-                    self.log_ui(f"[red]{msg}[/red]")
-                    prog.remove_task(file_task)
-                    return
-                await asyncio.sleep(1)
+                    resp = await self.kernel.stream(track.url, {})
+                    try:
+                        if resp.status not in (200, 206):
+                            raise IOError(f"HTTP {resp.status}")
+                        async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                            await self._consume_bandwidth(len(chunk))
+                            self.stats.bytes_downloaded += len(chunk)
+                            prog.update_task(main_task, advance=len(chunk))
+                            prog.update_task(file_task, advance=len(chunk))
+                            yield chunk
+                    finally:
+                        resp.close()
+            return gen()
+        return factory
+
+    async def analyze_work(self, meta: WorkMetadata, targets: List[TrackItem],
+                           prog: ProgressReporter, main_task: Any) -> dict:
+        """Stream every track through the portal analysis pipeline.
+
+        Audio never touches the disk: each track is piped into ffmpeg, split into
+        the 48kHz/stereo analysis stream and the 16kHz/mono ASR stream, and only
+        the resulting JSON is persisted.
+        """
+        from main.analysis import process_work
+
+        file_tasks: dict[int, Any] = {}
+
+        def factory_for(track: TrackItem):
+            task = prog.add_task(f"[cyan]Analyzing: {track.title[:30]}[/cyan]", total=track.size)
+            file_tasks[id(track)] = task
+            return self._open_stream(track, prog, main_task, task)
+
+        summary = await process_work(
+            meta.rj_id,
+            targets,
+            factory_for,
+            work_title=meta.title,
+        )
+
+        for task in file_tasks.values():
+            try:
+                prog.remove_task(task)
+            except Exception:
+                pass
+
+        self.stats.success = summary["tracks_ok"]
+        self.stats.failed = summary["tracks_failed"]
+        for title, reason in summary["failures"]:
+            self.stats.failures.append((title, reason))
+            self.log_ui(f"[red]Failed: {title}[/red]")
+
+        return summary
 
     def generate_m3u_playlist(self, root_path: Path, meta: WorkMetadata) -> None:
         """Generate a .m3u playlist file for all downloaded audio tracks in the folder."""

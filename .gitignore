@@ -6,3 +6,6 @@ Downloads/
 __pycache__/
 .vscode/
 .idea/
+*.db-shm
+*.db-wal
+logs/

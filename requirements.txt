@@ -1,13 +1,18 @@
-customtkinter
-pillow
+# 実行は asmr-portal の .venv で行うこと:
+#   /home/tora/Tora/asmr-portal/.venv/bin/python main.py
+#
+# 解析経路は asmr-portal の音響コア(librosa / mosqito / soundfile / scipy)を import して
+# 使うため、それらは portal 側の venv が提供する。ここに重複して書かない
+# (別バージョンを引き込むと解析結果がズレるため)。
+#
+# 外部バイナリ(PATH ではなく絶対パスで解決する):
+#   ffmpeg      … 音源のデコード / リサンプル
+#   whisper-cli … 文字起こし。WHISPER_CPP_MODEL の指定が必要で、
+#                 未設定なら ASR だけをスキップして解析は続行する。
+
 aiohttp
-aiofiles
-mutagen
-requests
-packaging
 rich
-aiodns
 pydantic
-faster-whisper
+packaging
+requests
 numpy
-scipy
