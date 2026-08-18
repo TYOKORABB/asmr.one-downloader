@@ -428,11 +428,20 @@ def select_slots(
     exclude_foreign_title: bool = True,
     min_rating: float = 4.5,
     min_rate_count: int = 30,
+    known: set[str] | None = None,
 ) -> list[tuple[dict[str, Any], str, int]]:
     """母集団から枠ごとに作品を選ぶ。返り値は (work, slot, 枠内順位).
 
     同じ作品が複数枠に該当することは多い（急上昇かつ月間1位など）。先に処理した
     枠が取り、後続の枠は次点に回す。これで合計件数が枠の合計を下回らない。
+
+    【`known`（取得済み）は選定の"前"に除く / 2026-08-18 修正】
+    以前は枠ごとに上位を選んでから、キュー投入の直前で「ライブラリ済み」を捨てていた。
+    ランキングは日々ほとんど動かないので、**毎回同じ上位100件が選ばれ、その全部が
+    取得済みとして捨てられ、新規キューが永久に0件になる**。実測では
+    「母集団1600件 → 選定100件 → 新規キュー0件」が12回連続し、
+    **DLsite の新規取り込みが7日間ゼロ**になっていた（母集団の残り約1,390件は
+    一度も検討されない）。除外を先に持ってくれば、枠は自動で次点へ降りていく。
     """
     def ok(w):
         return passes_filters(
@@ -441,10 +450,15 @@ def select_slots(
             min_rating=min_rating, min_rate_count=min_rate_count,
         )
 
-    cands = [w for w in pool if ok(w)]
-    ref = max((d for d in (_release_date(w) for w in cands) if d),
+    known = known or set()
+    passed = [w for w in pool if ok(w)]
+    # 基準日は「母集団の最新リリース」なので、取得済みを除く前に決める
+    # （除いた後だと日付がぶれて velocity の計算が揺れる）。
+    ref = max((d for d in (_release_date(w) for w in passed) if d),
               default=datetime.date.today())
-    logger.info("母集団: %d 件中 %d 件が足切り通過（基準日 %s）", len(pool), len(cands), ref)
+    cands = [w for w in passed if (_code_of(w) or "") not in known]
+    logger.info("母集団: %d 件中 %d 件が足切り通過 → 取得済み %d 件を除いて %d 件が候補（基準日 %s）",
+                len(pool), len(passed), len(passed) - len(cands), len(cands), ref)
 
     taken: set[str] = set()
     picked: list[tuple[dict[str, Any], str, int]] = []
@@ -488,7 +502,7 @@ def select_slots(
     take("fresh", fresh_pool, fresh)
 
     # 5) 殿堂: 累計DL順。母集団（直近）とは別クエリなので古い作品が入る。
-    classic_ok = [w for w in classic_pool if ok(w)]
+    classic_ok = [w for w in classic_pool if ok(w) and (_code_of(w) or "") not in known]
     take("classic", classic_ok, classic)
 
     return picked
@@ -535,12 +549,17 @@ async def run_scout(
             kernel, classic * 4, require_paid=require_paid
         )
 
+    # 取得済み（ライブラリ）を先に集めて選定へ渡す。**ここを渡さないと枠が進まない**。
+    known_codes = {c for c in (_code_of(w) for w in pool) if c and db.get_work(c)}
+    known_codes |= {c for c in (_code_of(w) for w in classic_pool) if c and db.get_work(c)}
+
     picked = select_slots(
         pool, classic_pool,
         rising=rising, monthly=monthly, fresh=fresh, classic=classic, sfw=sfw,
         require_paid=require_paid, exclude_trial=exclude_trial,
         exclude_foreign_title=exclude_foreign_title,
         min_rating=min_rating, min_rate_count=min_rate_count,
+        known=known_codes,
     )
 
     stats: dict[str, Any] = {
@@ -573,4 +592,14 @@ async def run_scout(
 
     logger.info("スカウト完了: 選定 %d 件 / 新規キュー %d 件 / 枠内訳 %s",
                 stats["selected"], stats["queued"], stats["by_slot"])
+
+    # 【枯渇を黙って続けない / 2026-08-18】母集団（直近リリース）を取り尽くすと
+    # 新規キューが 0 のまま静かに止まる。**エラーではないので誰も気づけない**
+    # （実測でそれが12日続き、DLsite の取り込みが7日間ゼロになった）。
+    # 目印になる1行を必ず出し、`asmr_weekly_report.py` がこれを拾って警告する。
+    if not dry_run and stats["queued"] == 0:
+        logger.warning(
+            "SCOUT_STARVED: 新規キュー0件。母集団 %d 件を取り尽くした可能性があります。"
+            "`--scout-pages` を増やすか、しきい値（--scout-min-rating / "
+            "--scout-min-rate-count）の見直しを検討してください。", stats["pool"])
     return stats
