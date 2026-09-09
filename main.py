@@ -18,6 +18,9 @@ from main.constants import *
 
 from main.app import *
 
+# スカウトの母集団ページ数は main/scout.py を正本にする（既定値の二重管理を避ける）
+from main.scout import _POOL_PAGES as _SCOUT_POOL_PAGES
+
 # ============================================================================
 # MAIN ENTRY POINT
 # ============================================================================
@@ -110,7 +113,12 @@ def main() -> None:
     parser.add_argument("--scout-monthly", type=int, default=25, metavar="N", help="Scout slot: works ranked high in DLsite monthly ranking (default 25)")
     parser.add_argument("--scout-fresh", type=int, default=10, metavar="N", help="Scout slot: highest downloads-per-day among recent releases (default 10). Deliberately NOT raised: asmr.one trails DLsite releases by ~2 months, so genuinely new works come from DLsite instead")
     parser.add_argument("--scout-classic", type=int, default=15, metavar="N", help="Scout slot: all-time cumulative downloads, for catalogue depth (default 15)")
-    parser.add_argument("--scout-pages", type=int, default=8, metavar="N", help="Scout: pages of 200 recent releases to use as the candidate pool (default 8 = 1600 works)")
+    # 【既定値は scout 側の定数に従わせる / 2026-09-09】ここに 8 を直書きしていたため、
+    # `main/scout.py` の `_POOL_PAGES` を 24 に上げても **CLI の既定値が上書きしていて効かなかった**
+    # （実測: 定数だけ変えて実行しても「母集団 1600 件」のままだった）。
+    parser.add_argument("--scout-pages", type=int, default=_SCOUT_POOL_PAGES, metavar="N",
+                        help=f"Scout: pages of 200 recent releases to use as the candidate pool "
+                             f"(default {_SCOUT_POOL_PAGES} = {_SCOUT_POOL_PAGES*200} works)")
     parser.add_argument("--scout-min-rating", type=float, default=4.5, metavar="X", help="Scout: minimum rate_average_2dp (default 4.5)")
     parser.add_argument("--scout-min-rate-count", type=int, default=30, metavar="N", help="Scout: minimum number of ratings, so unrated works are not picked (default 30)")
     parser.add_argument("--scout-include-free", action="store_true", help="Scout: include free (price 0) works. Default excludes them (download rankings are heavily biased toward free works)")
