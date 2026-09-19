@@ -365,6 +365,17 @@ async def process_work(
                 + (f"（例: {failures[0][1][:200]}）" if failures else "")
             )
 
+        # 作品単位のスコア: トラックごとに書いた刺激度・没入度を、全トラックの
+        # 15秒マクロから出し直した作品の値で上書きする（portal の update_work_scores）。
+        # これをしないとサイトは「代表1行＝たまたま選ばれた1トラック」の値を出す。
+        try:
+            batch = portal_bridge.batch()
+            await asyncio.to_thread(
+                batch.update_work_scores, [o.compressed for o in outcomes if o.compressed], rj_code
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("作品単位スコアの更新に失敗（続行）: %s", e)
+
         # 総合ヒートマップ: portal の実装は audio_file.stem で JSON を探すだけで
         # 音源本体を開かないため、合成 Path を渡せばそのまま使える。
         heatmap_url = None
@@ -390,6 +401,13 @@ async def process_work(
             transcript_url = await asyncio.to_thread(
                 _persist_transcript, payload, rj_code=rj_code, output_dir=output_dir
             )
+
+        # 実時間タイムラインと音の要約（作品ページの層A/B・レポートの時系列の素材）。
+        # heatmap と transcript を R2 に上げ終えた後に作る。失敗しても続行。
+        try:
+            await asyncio.to_thread(portal_bridge.batch().refresh_work_timeline, rj_code)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("実時間タイムラインの作成に失敗（続行）: %s", e)
 
     return {
         "rj_code": rj_code,
