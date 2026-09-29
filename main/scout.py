@@ -594,6 +594,9 @@ async def run_scout(
     # 取得済み（ライブラリ）を先に集めて選定へ渡す。**ここを渡さないと枠が進まない**。
     known_codes = {c for c in (_code_of(w) for w in pool) if c and db.get_work(c)}
     known_codes |= {c for c in (_code_of(w) for w in classic_pool) if c and db.get_work(c)}
+    # 恒久失敗（音源が壊れている等）として外した作品も候補から除く。
+    # これが無いと、キューから落としても次のスカウトが同じ作品をまた拾う。
+    known_codes |= db.dead_work_ids()
 
     picked = select_slots(
         pool, classic_pool,

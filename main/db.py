@@ -35,7 +35,19 @@ class LibraryVault:
                     rj_id TEXT PRIMARY KEY,
                     priority INTEGER DEFAULT 0,
                     status TEXT DEFAULT 'pending',
-                    added_at TIMESTAMP
+                    added_at TIMESTAMP,
+                    attempts INTEGER DEFAULT 0
+                )
+            """)
+            # 既存DBへの非破壊追加（SQLite は ADD COLUMN IF NOT EXISTS を持たない）
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(download_queue)")}
+            if "attempts" not in cols:
+                self.conn.execute("ALTER TABLE download_queue ADD COLUMN attempts INTEGER DEFAULT 0")
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS dead_works (
+                    rj_id TEXT PRIMARY KEY,
+                    reason TEXT,
+                    marked_at TIMESTAMP
                 )
             """)
             self.conn.execute("""
@@ -107,14 +119,48 @@ class LibraryVault:
         return self.conn.execute(sql, (q, q, q)).fetchall()
 
     def queue_add(self, rj_id: str, priority: int = 0) -> None:
-        """Add an RJ code to the download queue."""
+        """Add an RJ code to the download queue.
+
+        【`INSERT OR REPLACE` をやめた / 2026-09-30】スカウトは毎回「既にキューにある作品」も
+        投入し直す（実測40件/回）。OR REPLACE だと行ごと作り直すので **attempts が毎回0に戻り、
+        失敗回数で打ち切る仕組みが永久に発動しない**。優先度だけ更新して試行回数は保つ。
+        """
         with self.conn:
             self.conn.execute(
-                """INSERT OR REPLACE INTO download_queue 
-                   (rj_id, priority, status, added_at) 
-                   VALUES (?, ?, 'pending', ?)""",
+                """INSERT INTO download_queue (rj_id, priority, status, added_at, attempts)
+                   VALUES (?, ?, 'pending', ?, 0)
+                   ON CONFLICT(rj_id) DO UPDATE SET priority = excluded.priority""",
                 (rj_id, priority, datetime.now())
             )
+
+    def queue_bump_attempts(self, rj_id: str) -> int:
+        """失敗を1回数えて、その作品の通算試行回数を返す。"""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE download_queue SET attempts = COALESCE(attempts, 0) + 1 WHERE rj_id = ?",
+                (rj_id,))
+        row = self.conn.execute(
+            "SELECT attempts FROM download_queue WHERE rj_id = ?", (rj_id,)).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    def mark_dead(self, rj_id: str, reason: str) -> None:
+        """恒久的に取得できない作品として記録する。
+
+        スカウトはライブラリに無い作品を候補にするので、キューから外しただけでは
+        **次のスカウトが同じ壊れた作品をまた拾ってくる**。ここに記録した作品は
+        `known` に混ぜて候補から除く。手で復活させたいときはこの行を消せばよい。
+        """
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO dead_works (rj_id, reason, marked_at) VALUES (?, ?, ?)
+                   ON CONFLICT(rj_id) DO UPDATE SET reason = excluded.reason,
+                                                    marked_at = excluded.marked_at""",
+                (rj_id, reason, datetime.now())
+            )
+
+    def dead_work_ids(self) -> set:
+        """恒久失敗として記録済みの RJ コード。"""
+        return {r[0] for r in self.conn.execute("SELECT rj_id FROM dead_works")}
 
     def queue_remove(self, rj_id: str) -> None:
         """Remove an RJ code from the download queue."""

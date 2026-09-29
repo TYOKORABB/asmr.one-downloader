@@ -94,6 +94,7 @@ class Mainframe:
         self.max_works = None                # 1回あたりの最大処理作品数（None=無制限）
         self.work_interval = 0.0             # 作品間の待機秒（asmr.one/DLsite への礼儀）
         self.max_consecutive_failures = 3    # 連続ネットワーク失敗での安全停止しきい値
+        self.max_queue_attempts = 5          # 同じ作品が何回失敗したら諦めるか（キュー先頭の目詰まり防止）
         self.deadline_min = None             # 1回の実行時間の予算（分）。None=無制限
         
         if not self.config.output_dir.exists():
@@ -931,8 +932,24 @@ Timeout: {self.config.timeout}s
                 if status == "net_fail":
                     consec_net += 1
                     seen_failed.add(rj)
-                    self.db.queue_update_status(rj, 'pending')  # 次回 cron で再試行
                     failed_rjs.append(rj)
+                    # 【2026-09-30】ネット失敗は再試行するが、無限には粘らない。
+                    # 音源そのものが壊れている作品（ffmpeg の DecodeError 等）は毎回同じ所で落ち、
+                    # 優先度が高いとキュー先頭に居座って**以降の作品が1件も処理されなくなる**
+                    # （実測 RJ01523323 が 6ラン連続で枠を潰した）。失敗の文面で見分けようとすると
+                    # 「途中で切れたダウンロード」と「元から壊れた音源」が同じ文言になるため、
+                    # 回数で打ち切る。落としても library には入らないのでスカウトが後日また拾う。
+                    attempts = self.db.queue_bump_attempts(rj)
+                    if attempts >= self.max_queue_attempts:
+                        self.db.queue_remove(rj)
+                        self.db.mark_dead(rj, f"{attempts}回連続で失敗")
+                        console.print(
+                            f"[yellow]{rj} は {attempts} 回連続で失敗したためキューから外します"
+                            "（音源の破損などの恒久的な失敗とみなす）。[/yellow]"
+                        )
+                        logging.warning("Dropping %s from queue after %d failed attempts", rj, attempts)
+                    else:
+                        self.db.queue_update_status(rj, 'pending')  # 次回 cron で再試行
                     if self.scheduled and consec_net >= self.max_consecutive_failures:
                         console.print(
                             f"\n[bold red]⚠ 連続 {consec_net} 件のネットワーク失敗。"
