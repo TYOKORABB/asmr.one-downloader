@@ -8,7 +8,7 @@
                                               ▼
                      per-track JSON ─▶ R2 ─▶ asmr_tracks upsert
                      total_heatmap  ─▶ R2
-                     transcript     ─▶ R2 ─▶ transcript_url 保存 + review_jobs 投入
+                     transcript     ─▶ R2 ─▶ transcript_url 保存
 
 算出ロジックは全て portal から import した同一コードを呼ぶ。ここが持つのは配管だけ。
 ディスクに書くのは数十〜数百 KB の JSON のみ（アップロード後に破棄）。
@@ -237,9 +237,9 @@ def _persist_transcript(payload: dict, *, rj_code: str, output_dir: Path) -> str
         return None
 
     try:
-        batch._save_transcript_url_and_seed_review(rj_code, url)
+        batch._save_transcript_url(rj_code, url)
     except Exception as e:  # noqa: BLE001
-        logger.warning("transcript_url の保存 / review_jobs 投入に失敗: %s", e)
+        logger.warning("transcript_url の保存に失敗: %s", e)
     return url
 
 
